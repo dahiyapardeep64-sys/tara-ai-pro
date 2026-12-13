@@ -1,0 +1,113 @@
+name: Build Tara AI Pro APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Pre-installed Android SDK
+        run: |
+          if [ -z "$ANDROID_HOME" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+            export ANDROID_HOME="/usr/local/lib/android/sdk"
+          fi
+          SDKMANAGER=$(find "$ANDROID_HOME" -name "sdkmanager" -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
+      - name: Extract ZIP and Build Native Android APK
+        run: |
+          mkdir -p workdir
+          ZIP_FILE=$(find . -maxdepth 3 -iname "*.zip" -not -path "./.git/*" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE..."
+            unzip -o "$ZIP_FILE" -d workdir
+          else
+            cp -r . workdir/
+            rm -rf workdir/.git workdir/.github workdir/workdir
+          fi
+
+          GRADLE_ROOT=$(find workdir \( -name "settings.gradle" -o -name "settings.gradle.kts" \) -not -path "*/.*" | head -n 1)
+          if [ -z "$GRADLE_ROOT" ]; then
+            GRADLE_ROOT=$(find workdir \( -name "build.gradle" -o -name "build.gradle.kts" \) -not -path "*/app/*" | head -n 1)
+          fi
+
+          if [ -z "$GRADLE_ROOT" ]; then
+            echo "ERROR: Android project files ya .zip file nahi mili."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$GRADLE_ROOT")
+          echo "Building Android project in: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          if [ -n "$ANDROID_HOME" ]; then
+            echo "sdk.dir=$ANDROID_HOME" > local.properties
+          fi
+
+          rm -f debug.keystore app/debug.keystore
+          keytool -genkeypair -noprompt \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          if [ -d "app" ]; then
+            cp debug.keystore app/debug.keystore
+          fi
+
+          SIGN_ARGS="-Pandroid.injected.signing.store.file=$PWD/debug.keystore -Pandroid.injected.signing.store.password=android -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android"
+
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug $SIGN_ARGS --no-daemon
+          else
+            WRAPPER_PROPS=$(find . -name "gradle-wrapper.properties" | head -n 1)
+            GRADLE_VER=""
+            if [ -n "$WRAPPER_PROPS" ]; then
+              GRADLE_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "$WRAPPER_PROPS" | head -n 1 | sed 's/gradle-//')
+            fi
+            if [ -n "$GRADLE_VER" ]; then
+              echo "Installing exact Gradle $GRADLE_VER..."
+              curl -sL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o /tmp/gradle.zip
+              unzip -q /tmp/gradle.zip -d /tmp/gradle_dist
+              GRADLE_BIN=$(find /tmp/gradle_dist -name "gradle" -type f | head -n 1)
+              chmod +x "$GRADLE_BIN"
+              "$GRADLE_BIN" assembleDebug $SIGN_ARGS --no-daemon
+            else
+              gradle assembleDebug $SIGN_ARGS --no-daemon
+            fi
+          fi
+
+          APK_FILE=$(find . -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "ERROR: APK file generate nahi hui."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/apk_out"
+          cp "$APK_FILE" "$GITHUB_WORKSPACE/apk_out/Tara-AI-Pro.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tara-AI-Pro-APK
+          path: apk_out/Tara-AI-Pro.apk
